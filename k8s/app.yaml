@@ -1,0 +1,42 @@
+# Needs a Secret named golden-record with DATABASE_URL and API_KEYS.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: golden-record
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: golden-record}
+  template:
+    metadata:
+      labels: {app: golden-record}
+    spec:
+      containers:
+        - name: api
+          image: golden-record:latest # replace with your registry and tag
+          ports: [{containerPort: 8000}]
+          envFrom: [{secretRef: {name: golden-record}}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8000}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8000}
+          startupProbe:
+            httpGet: {path: /healthz, port: 8000}
+            failureThreshold: 30
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: golden-record
+spec:
+  selector: {app: golden-record}
+  ports: [{port: 80, targetPort: 8000}]
