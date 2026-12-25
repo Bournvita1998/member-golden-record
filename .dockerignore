@@ -1,6 +1,7 @@
 .git
 .venv
-data
+data/*
+!data/measure_cutoffs.csv
 tests
 **/__pycache__
 .env

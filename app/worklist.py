@@ -1,5 +1,7 @@
-"""Rank the members a care manager can call. Pure functions, no I/O."""
+"""Rank the members a care manager can call."""
+import csv
 from datetime import date, datetime
+from pathlib import Path
 
 # ASSUMPTION: tier 4 is the highest risk. The field dictionary does not say, and
 # the data shows no pattern. Applied when the list is read, so flipping it needs no re-ingest.
@@ -68,3 +70,42 @@ def gap_status(record: dict, claims: list[dict]) -> list[dict]:
             + [{"source": "claim", "says": "service received"} | c for c in evidence],
         })
     return result
+
+
+# --- Today's 20: the same members, with a score that doubles near a cutoff ---
+
+CUTOFFS_FILE = Path(__file__).parent.parent / "data" / "measure_cutoffs.csv"
+URGENT_DAYS = 30
+
+
+def load_cutoffs(path: Path = CUTOFFS_FILE) -> dict[str, date]:
+    """Last workable date to close each measure."""
+    with open(path, newline="") as f:
+        return {r["measure"].strip().upper(): date.fromisoformat(r["closure_cutoff"].strip())
+                for r in csv.DictReader(f)}
+
+
+def days_left(measure: str, cutoffs: dict[str, date], snapshot: date) -> int | None:
+    return (cutoffs[measure] - snapshot).days if measure in cutoffs else None
+
+
+def is_urgent(days: int | None) -> bool:
+    """Under 30 days away. A cutoff that has passed is not urgent: the gap can no longer close."""
+    return days is not None and 0 <= days < URGENT_DAYS
+
+
+def base_score(fields: dict) -> int:
+    """Puts members in the same order as the current list: risk tier first, then open gaps."""
+    return 10 * risk(fields["risk_tier"]) + len(fields["open_gaps"] or [])
+
+
+def today_score(fields: dict, cutoffs: dict[str, date], snapshot: date) -> int:
+    """Doubled once per member, however many of their gaps are urgent."""
+    urgent = any(is_urgent(days_left(g, cutoffs, snapshot)) for g in fields["open_gaps"] or [])
+    return base_score(fields) * (2 if urgent else 1)
+
+
+def today_key(fields: dict, mbr_id: str, cutoffs: dict[str, date], snapshot: date) -> tuple:
+    """Wrong numbers stay last, and ties break as they do in the current list."""
+    wrong, _, _, last_contact, _ = priority_key(fields, mbr_id)
+    return wrong, -today_score(fields, cutoffs, snapshot), last_contact, mbr_id

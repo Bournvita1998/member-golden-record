@@ -268,6 +268,83 @@ def get_worklist(care_manager: str, who: Caller, conn: Db, source: Source, limit
     }
 
 
+# --- Today's 20 ---
+# Kept apart from the current list on purpose: a fault here, or in the cutoffs file, cannot affect it.
+
+def todays_20(conn, tenant: str, source: str, care_manager: str | None) -> dict:
+    snapshot = conn.execute("""SELECT max(snapshot_date) FROM ingest_run WHERE tenant_id = %s AND source = %s
+                               AND kind = 'members' AND status = 'completed'""", [tenant, source]).fetchone()[0]
+    where, args = "tenant_id = %s AND source = %s", [tenant, source]
+    if care_manager:
+        where, args = where + " AND lower(care_manager) = lower(%s)", args + [care_manager]
+    panel = rows(conn, f"SELECT * FROM golden_member WHERE {where}", args)
+    if not panel:
+        raise HTTPException(404, "no members found")
+    weighting = os.environ.get("DEADLINE_WEIGHTING", "on").lower() != "off"
+    try:
+        cutoffs = worklist.load_cutoffs()
+    except (OSError, KeyError, ValueError, AttributeError):
+        logs.event("cutoffs_unreadable", logging.ERROR)
+        raise HTTPException(503, "measure cutoffs are unavailable; use /v1/worklist") from None
+
+    scoring = cutoffs if weighting else {}
+    ranked = sorted((r for r in panel if not worklist.exclusions(r)),
+                    key=lambda r: worklist.today_key(r["record"]["fields"], r["mbr_id"], scoring, snapshot))
+    top = ranked[:20]
+    claims = claims_by_member(conn, tenant, source, [r["mbr_id"] for r in top])
+    data = []
+    for rank, row in enumerate(top, 1):
+        fields = row["record"]["fields"]
+        base, score = worklist.base_score(fields), worklist.today_score(fields, scoring, snapshot)
+        member = member_view(row, claims.get(row["mbr_id"], []))
+        why = worklist.reasons(fields)
+        for gap in member["gaps"]:
+            days = worklist.days_left(gap["measure"], cutoffs, snapshot)
+            gap |= {"closure_cutoff": cutoffs.get(gap["measure"]), "days_left": days}
+            if weighting and worklist.is_urgent(days):
+                why.append(f"{gap['measure']} cutoff in {days} days: score doubled")
+        data.append({"rank": rank, "score": score, "base_score": base, "reasons": why} | member)
+    return {"snapshot_date": snapshot, "deadline_weighting": "on" if weighting else "off",
+            "care_manager": care_manager, "callable": len(ranked), "data": data}
+
+
+@app.get("/v1/worklist/today")
+def get_today(who: Caller, conn: Db, source: Source, care_manager: str | None = None):
+    """The 20 members to call today, for the whole plan or one care manager.
+
+    A member's score doubles once if any open gap is under 30 days from its cutoff,
+    counted from the export snapshot. Consent and duplicate rules match /v1/worklist.
+    """
+    return todays_20(conn, who["tenant"], source, care_manager)
+
+
+@app.get("/today", response_class=HTMLResponse)
+def today_page(who: Caller, conn: Db, source: Source, care_manager: str | None = None):
+    """Today's 20 as a page. In a browser, leave the username blank and use the key as password."""
+    t = todays_20(conn, who["tenant"], source, care_manager)
+    managers = [m for (m,) in conn.execute(
+        """SELECT DISTINCT care_manager FROM golden_member
+           WHERE tenant_id = %s AND source = %s AND care_manager IS NOT NULL ORDER BY 1""", [who["tenant"], source])]
+    e = lambda value: html.escape(str(value))
+    options = "".join(f"<option{' selected' if m == care_manager else ''}>{e(m)}</option>" for m in managers)
+    body = "".join(
+        f"<tr><td>{m['rank']}</td><td>{e(m['first_name'])} {e(m['last_name'])}<br><small>{e(m['mbr_id'])}</small></td>"
+        f"<td>{e(m['phone'])}<br><small>language: {e(m['preferred_language'])}</small></td><td>{e(m['care_manager'])}</td>"
+        f"<td>{'<br>'.join(e(g['measure'] + (' (possibly closed)' if g['status'] != 'open' else '') + (f': {g["days_left"]} days left' if g['days_left'] is not None else '')) for g in m['gaps'])}</td>"
+        f"<td>{m['score']}</td><td>{'<br>'.join(map(e, m['reasons']))}</td></tr>" for m in t["data"])
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Today's 20</title>
+<meta name="viewport" content="width=device-width">
+<style>body{{font:15px system-ui;margin:2rem}}table{{border-collapse:collapse;margin:1rem 0}}
+td,th{{border:1px solid #ccc;padding:.4rem .7rem;text-align:left;vertical-align:top}}small{{color:#555}}</style>
+<h1>Today's 20: {e(care_manager or "whole plan")}</h1>
+<form><label>Care manager <select name="care_manager"><option value="">Whole plan</option>{options}</select></label>
+<button>Show</button></form>
+<p>Showing {len(t["data"])} of {t["callable"]} members who can be called. Days are counted from the
+{t["snapshot_date"]} export. Deadline weighting is {t["deadline_weighting"]}.</p>
+<table><tr><th>Rank</th><th>Member</th><th>Phone</th><th>Care manager</th><th>Open gaps</th><th>Score</th><th>Why</th></tr>
+{body}</table></html>"""
+
+
 # --- suspected duplicates ---
 
 @app.get("/v1/review-queue")
