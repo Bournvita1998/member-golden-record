@@ -4,7 +4,9 @@ Ingests Northstar CareOS member exports and claims, merges them into one golden 
 
 It is built around last year's two failures: calling the same person twice, and contacting someone who had opted out.
 
-**Deployed URL:** _add after deploy_
+**Deployed URL:** https://member-golden-record-zw40.onrender.com ([API docs](https://member-golden-record-zw40.onrender.com/docs), [status page](https://member-golden-record-zw40.onrender.com/admin))
+
+It runs on a free instance that sleeps when idle, so the first request can take a minute. API keys are supplied with the submission.
 
 ## Run it
 
@@ -54,7 +56,7 @@ Send the key as `X-API-Key`. The key decides the tenant, so a request cannot nam
 
 ### Replay proof
 
-The same four files, loaded twice:
+The same four files, loaded twice into the deployed service:
 
 | | Accepted | Unchanged | Members | Contactable | Fingerprint of all golden records |
 |---|---|---|---|---|---|
