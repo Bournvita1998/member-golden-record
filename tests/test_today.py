@@ -1,5 +1,6 @@
 import json
-from datetime import date
+import random
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,31 @@ def test_each_care_manager_gets_their_own_callable_members(client):
         assert set(ids(body)) == set(expected)  # all have under 20, so weighting drops nobody
         keys = [(m["last_contact_outcome"] == "wrong_number", -m["score"]) for m in body["data"]]
         assert keys == sorted(keys)
+
+
+def test_large_panel_matches_an_independent_ranking(client):
+    rng, records = random.Random(7), []
+    for i in range(600):
+        records.append(BASE | {
+            "mbr_id": f"SYN-M-3{i:05}", "last_name": f"N{i}", "care_manager": rng.choice(["Brooks T.", "brooks t."]),
+            "risk_tier": rng.choice([1, 2, 3, 4, None]), "phone": rng.choice(["(216) 555-0100", "(216) 555-0101", "N/A"]),
+            "open_gaps": rng.sample(["CBP", "GSD", "BCS-E"], rng.randint(0, 3)),
+            "last_contact_at": rng.choice([None, "2026-11-01T12:00:00Z", "2026-11-01T08:00:00-05:00"]),
+            "last_contact_outcome": rng.choice(["reached", "wrong_number", None]),
+            "outreach_opt_out": rng.choice(["N", "N", "Y", ""])})
+    send(client, page(*records))
+
+    def key(r):
+        base = 10 * (r["risk_tier"] or 0) + len(r["open_gaps"])
+        last = r["last_contact_at"]
+        wrong = last is not None and r["last_contact_outcome"] == "wrong_number"
+        return (wrong, -base * (2 if {"CBP", "GSD"} & set(r["open_gaps"]) else 1),
+                datetime.fromisoformat(last).timestamp() if last else 0, r["mbr_id"])
+    allowed = [r for r in records if r["outreach_opt_out"] == "N" and r["phone"] != "N/A" and r["open_gaps"]]
+    body = today(client).json()
+    assert ids(body) == [r["mbr_id"] for r in sorted(allowed, key=key)][:20]
+    current = client.get("/v1/worklist", params={"care_manager": "Brooks T."}, headers=READER).json()
+    assert [body[k] for k in ("panel_size", "callable", "excluded")] == [current[k] for k in ("panel_size", "callable", "excluded")]
 
 
 def test_list_stops_at_20_and_weighting_decides_who_is_on_it(client):

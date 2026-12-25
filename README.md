@@ -82,7 +82,7 @@ A narrower daily view on top of the current list, which is unchanged: `tests/cur
 
 ### Why no list reaches 20
 
-The export has 112 members for six care managers, and 42 cannot be called:
+The export is a sample, not anyone's full panel (confirmed by Tobias), so short lists reflect the extract, not staffing. It has 112 members for six care managers, and 42 cannot be called:
 
 | Care manager | Members | Can be called | If every fixable block cleared |
 |---|---|---|---|
@@ -96,9 +96,19 @@ The export has 112 members for six care managers, and 42 cannot be called:
 - **May be fixable (23):** 18 blank opt-outs, 4 unusable phones, 1 suspected duplicate.
 - **Not fixable (19):** 16 opted out, 3 deceased.
 
-Even with every fix, only Jackson D. would reach 20, so the main limit is the size of the export: 112 of the plan's 339,000 members.
+Even with every fix, only Jackson D. would reach 20 from this sample.
 
-Known limits: the `/today` overview reads every member, so it needs running totals before 339,000 members. Days are counted from the snapshot, so a stale export overstates the time left.
+### Built for full panels
+
+With full panels, lists should pass 20, and the weighting will then decide who is called, not just the order. Review its effect again on the first full export.
+
+Filtering and ranking run in the database, so only the top 20 load into memory. Measured on a laptop with 339,024 synthetic members and about 60,000 per care manager, far more than a real panel: a list takes about 0.5 s and the overview about 1.2 s, with no memory growth. The existing `/v1/worklist` was left alone and still loads the whole panel: about 2.5 s and 280 MB at that size.
+
+### Blank opt-outs until Compliance rules
+
+The 18 members with a blank opt-out are not contactable. They appear on neither list and are counted as `consent_unknown`. Nothing is guessed. A readable "no" in any export makes a member callable, and a readable "yes" blocks them permanently. If Compliance decides that blank means contactable, that is a code change, made only on their written decision.
+
+Known limit: days are counted from the snapshot, so a stale export overstates the time left.
 
 ## Data issues found
 
@@ -122,7 +132,7 @@ No ID repeats within the export, and no claim conflicts with an open gap. Tests 
 |---|---|
 | Risk tier 4 is the highest. Neither the dictionary nor the data says. It is one constant in `app/worklist.py` and needs no re-ingest | Tobias |
 | The priority order above | Tobias, care managers |
-| This export is a sample, not each care manager's full panel | Tobias |
+| Score weights: 10 per risk tier, 1 per open gap | Tobias |
 | Blank opt-out means "do not contact yet" | Fatima, Compliance |
 | `A1C-LAB` is evidence for GSD. It shows a test happened, not its result | Quality |
 | A member missing from an export has not left the plan | Northstar |

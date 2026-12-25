@@ -272,13 +272,27 @@ def get_worklist(care_manager: str, who: Caller, conn: Db, source: Source, limit
 # --- Today's 20 ---
 # Kept apart from the current list on purpose: a fault here, or in the cutoffs file, cannot affect it.
 
+def coverage(conn, tenant: str, source: str, care_manager: str | None = None) -> list[dict]:
+    """Per care manager: how many members can be called, and why the rest cannot."""
+    where, args = "tenant_id = %s AND source = %s", [tenant, source]
+    if care_manager is not None:
+        where, args = where + " AND lower(care_manager) = lower(%s)", args + [care_manager]
+    return rows(conn, f"""
+        WITH reasons AS (SELECT care_manager, {worklist.LEFT_OUT} AS why FROM golden_member WHERE {where}),
+        totals AS (SELECT lower(care_manager) AS id, min(care_manager) AS care_manager, count(*) AS panel_size,
+                          count(*) FILTER (WHERE cardinality(why) = 0) AS callable FROM reasons GROUP BY 1),
+        counted AS (SELECT lower(care_manager) AS id, reason, count(*) AS n
+                    FROM reasons, unnest(why) AS reason GROUP BY 1, 2)
+        SELECT t.care_manager, t.panel_size, t.callable, coalesce((SELECT json_object_agg(reason, n ORDER BY n DESC, reason)
+            FROM counted c WHERE c.id IS NOT DISTINCT FROM t.id), '{{}}') AS excluded
+        FROM totals t ORDER BY t.care_manager NULLS LAST""", args)
+
+
 def todays_20(conn, tenant: str, source: str, care_manager: str) -> dict:
     snapshot = conn.execute("""SELECT max(snapshot_date) FROM ingest_run WHERE tenant_id = %s AND source = %s
                                AND kind = 'members' AND status = 'completed'""", [tenant, source]).fetchone()[0]
-    panel = rows(conn, """SELECT * FROM golden_member
-                          WHERE tenant_id = %s AND source = %s AND lower(care_manager) = lower(%s)""",
-                 [tenant, source, care_manager])
-    if not panel:
+    found = coverage(conn, tenant, source, care_manager)
+    if not found:
         raise HTTPException(404, "no members for this care manager")
     weighting = os.environ.get("DEADLINE_WEIGHTING", "on").lower() != "off"
     try:
@@ -288,9 +302,12 @@ def todays_20(conn, tenant: str, source: str, care_manager: str) -> dict:
         raise HTTPException(503, "measure cutoffs are unavailable; use /v1/worklist") from None
 
     scoring = cutoffs if weighting else {}
-    ranked = sorted((r for r in panel if not worklist.exclusions(r)),
-                    key=lambda r: worklist.today_key(r["record"]["fields"], r["mbr_id"], scoring, snapshot))
-    top = ranked[:20]
+    top = rows(conn, f"""SELECT * FROM golden_member
+                         WHERE tenant_id = %(tenant)s AND source = %(source)s AND lower(care_manager) = lower(%(manager)s)
+                         AND cardinality({worklist.LEFT_OUT}) = 0
+                         ORDER BY {worklist.TODAY_ORDER} LIMIT 20""",
+               {"tenant": tenant, "source": source, "manager": care_manager,
+                "urgent": [m for m in scoring if worklist.is_urgent(worklist.days_left(m, scoring, snapshot))]})
     claims = claims_by_member(conn, tenant, source, [r["mbr_id"] for r in top])
     data = []
     for rank, row in enumerate(top, 1):
@@ -306,7 +323,7 @@ def todays_20(conn, tenant: str, source: str, care_manager: str) -> dict:
         why = worklist.reasons(fields) + ([f"score doubled: {', '.join(urgent)}"] if urgent else [])
         data.append({"rank": rank, "score": score, "base_score": base, "reasons": why} | member)
     return {"snapshot_date": snapshot, "deadline_weighting": "on" if weighting else "off",
-            "care_manager": panel[0]["care_manager"], **worklist.coverage(panel), "data": data}
+            **found[0], "data": data}
 
 
 @app.get("/v1/worklist/today")
@@ -333,16 +350,9 @@ def today_page(who: Caller, conn: Db, source: Source, care_manager: str = ""):
     """Today's 20 as a page. In a browser, leave the username blank and use the key as password."""
     e = lambda value: html.escape(str(value))
     if not care_manager:
-        # Only the columns that decide who is left out, not whole records.
-        panels = {}
-        for row in rows(conn, """SELECT care_manager, blocks, group_blocks, jsonb_build_object('fields', jsonb_build_object(
-                                     'open_gaps', record->'fields'->'open_gaps', 'phone', record->'fields'->'phone')) AS record
-                                 FROM golden_member WHERE tenant_id = %s AND source = %s
-                                 ORDER BY care_manager NULLS LAST""", [who["tenant"], source]):
-            panels.setdefault(row["care_manager"], []).append(row)
         body = ""
-        for name, panel in panels.items():
-            c = worklist.coverage(panel)
+        for c in coverage(conn, who["tenant"], source):
+            name = c["care_manager"]
             link = f'<a href="/today?{urlencode({"care_manager": name, "source": source})}">{e(name)}</a>' if name else "No care manager"
             body += (f"<tr><td>{link}</td><td>{c['panel_size']}</td><td>{c['callable']}</td>"
                      f"<td>{left_out(c['excluded'])}</td></tr>")

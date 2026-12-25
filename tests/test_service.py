@@ -120,6 +120,16 @@ def test_stale_and_newer_records_cannot_clear_an_opt_out(client):
     assert found["not_contactable_because"] == ["opted_out"]
 
 
+def test_blank_consent_blocks_until_a_readable_no_arrives(client):
+    blank = BASE | {"outreach_opt_out": ""}
+    send(client, page(blank))
+    assert member(client).json()["not_contactable_because"] == ["consent_unknown"]
+    for path in ("/v1/worklist", "/v1/worklist/today"):
+        assert client.get(path, params={"care_manager": "Brooks T."}, headers=READER).json()["data"] == []
+    send(client, page(blank | {"outreach_opt_out": "N"}, snapshot="2026-12-17"))
+    assert member(client).json()["contactable"]
+
+
 def test_database_refuses_a_contactable_opted_out_member(client):
     send(client, page(BASE | {"outreach_opt_out": "Y"}))
     with app.state.pool.connection() as conn, pytest.raises(psycopg.errors.CheckViolation):

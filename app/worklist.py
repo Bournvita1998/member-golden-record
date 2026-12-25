@@ -1,6 +1,5 @@
 """Rank the members a care manager can call."""
 import csv
-from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 
@@ -106,14 +105,12 @@ def today_score(fields: dict, cutoffs: dict[str, date], snapshot: date) -> int:
     return base_score(fields) * (2 if urgent else 1)
 
 
-def today_key(fields: dict, mbr_id: str, cutoffs: dict[str, date], snapshot: date) -> tuple:
-    """Wrong numbers stay last, and ties break as they do in the current list."""
-    wrong, _, _, last_contact, _ = priority_key(fields, mbr_id)
-    return wrong, -today_score(fields, cutoffs, snapshot), last_contact, mbr_id
-
-
-def coverage(panel: list[dict]) -> dict:
-    """How many of these members can be called, and why the rest cannot."""
-    why = [exclusions(row) for row in panel]
-    return {"panel_size": len(panel), "callable": sum(not w for w in why),
-            "excluded": dict(Counter(reason for w in why for reason in w).most_common())}
+# Today's 20 is filtered and ranked in the database, so a full panel never loads into memory.
+# LEFT_OUT mirrors exclusions(), and TODAY_ORDER mirrors priority_key() with today_score().
+LEFT_OUT = """(blocks || group_blocks
+    || CASE WHEN cardinality(open_gaps) = 0 THEN ARRAY['no_open_gaps'] ELSE '{}' END
+    || CASE WHEN record->'fields'->>'phone' IS NULL THEN ARRAY['no_usable_phone'] ELSE '{}' END)"""
+TODAY_ORDER = f"""coalesce(record->'fields'->>'last_contact_outcome' = 'wrong_number', false),
+    (10 * coalesce({'risk_tier' if HIGHEST_TIER_IS_4 else '5 - risk_tier'}, 0) + cardinality(open_gaps))
+        * CASE WHEN open_gaps && %(urgent)s::text[] THEN 2 ELSE 1 END DESC,
+    last_contact_at NULLS FIRST, mbr_id COLLATE "C\""""
