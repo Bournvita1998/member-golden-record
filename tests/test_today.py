@@ -63,6 +63,7 @@ def test_known_member_is_doubled(client):
         send(client, p)
     first = today(client, care_manager="Brooks T.").json()["data"][0]
     assert (first["mbr_id"], first["base_score"], first["score"]) == ("SYN-M-607142", 43, 86)
+    assert first["reasons"][-1] == "score doubled: CBP cutoff in 20 days, GSD cutoff in 27 days"
     assert {g["measure"]: g["days_left"] for g in first["gaps"]} == {"BCS-E": 83, "CBP": 20, "GSD": 27}
 
 

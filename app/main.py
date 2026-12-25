@@ -297,12 +297,13 @@ def todays_20(conn, tenant: str, source: str, care_manager: str | None) -> dict:
         fields = row["record"]["fields"]
         base, score = worklist.base_score(fields), worklist.today_score(fields, scoring, snapshot)
         member = member_view(row, claims.get(row["mbr_id"], []))
-        why = worklist.reasons(fields)
+        urgent = []
         for gap in member["gaps"]:
             days = worklist.days_left(gap["measure"], cutoffs, snapshot)
             gap |= {"closure_cutoff": cutoffs.get(gap["measure"]), "days_left": days}
             if weighting and worklist.is_urgent(days):
-                why.append(f"{gap['measure']} cutoff in {days} days: score doubled")
+                urgent.append(f"{gap['measure']} cutoff in {days} days")
+        why = worklist.reasons(fields) + ([f"score doubled: {', '.join(urgent)}"] if urgent else [])
         data.append({"rank": rank, "score": score, "base_score": base, "reasons": why} | member)
     return {"snapshot_date": snapshot, "deadline_weighting": "on" if weighting else "off",
             "care_manager": care_manager, "callable": len(ranked), "data": data}
