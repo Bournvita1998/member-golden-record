@@ -1,4 +1,6 @@
+import json
 import random
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
@@ -22,6 +24,7 @@ def everything(client):
 def test_export_loads_and_reconciles(client):
     runs = [send(client, p).json() for p in PAGES]
     assert [r["accepted"] for r in runs] == [50, 50, 12]
+    assert all(r["started_at"].endswith(("Z", "+00:00")) for r in runs)
     assert [r["report"]["missing_pages"] for r in runs] == [[2, 3], [3], []]
     assert send(client, CLAIMS, "claims").json()["accepted"] == 4
     s = everything(client)
@@ -71,6 +74,27 @@ def test_concurrent_replays_do_not_duplicate(client):
     assert status(client)["members"]["total"] == 112
 
 
+def test_overlapping_uploads_cannot_lose_an_opt_out(client, monkeypatch):
+    # Without the tenant lock, each upload merges before seeing the other's version.
+    rebuild = ingest.rebuild
+
+    def slow_rebuild(*args, **kwargs):
+        time.sleep(0.2)
+        rebuild(*args, **kwargs)
+        time.sleep(0.2)
+    monkeypatch.setattr(ingest, "rebuild", slow_rebuild)
+    docs = [page(BASE | {"outreach_opt_out": "Y"}), page(BASE | {"last_contact_at": "2026-12-01T00:00:00Z"})]
+    for doc_order in (docs, docs[::-1]):
+        with app.state.pool.connection() as conn:
+            conn.execute("TRUNCATE ingest_run, raw_member, golden_member")
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(send, client, doc_order[0])
+            time.sleep(0.05)
+            second = pool.submit(send, client, doc_order[1])
+            assert first.result().status_code == second.result().status_code == 201
+        assert member(client).json()["not_contactable_because"] == ["opted_out"]
+
+
 def test_same_record_twice_in_one_page_is_counted_once(client):
     run = send(client, page(BASE, BASE)).json()
     assert (run["received"], run["accepted"], run["unchanged"]) == (2, 1, 1)
@@ -114,7 +138,6 @@ def test_bad_records_are_quarantined_once_and_good_ones_kept(client):
                BASE | {"mbr_id": "SYN-M-000002", "last_name": "a\u0000b"},
                BASE | {"mbr_id": "SYN-M-000003", "last_name": "\ud800"})
     # json= would refuse the broken surrogate, so send it escaped.
-    import json
     for expected in (1, 0):
         run = client.post("/v1/ingest-runs?kind=members", content=json.dumps(doc), headers=ADMIN).json()
         assert (run["accepted"], run["quarantined"]) == (expected, 5)

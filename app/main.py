@@ -36,7 +36,8 @@ def load_keys() -> dict[str, dict]:
 async def lifespan(app: FastAPI):
     logs.setup()
     app.state.keys = load_keys()
-    with ConnectionPool(os.environ["DATABASE_URL"], min_size=1, max_size=10, timeout=10) as pool:
+    with ConnectionPool(os.environ["DATABASE_URL"], min_size=1, max_size=10, timeout=10,
+                        kwargs={"options": "-c timezone=UTC"}) as pool:
         pool.wait(timeout=30)
         with pool.connection() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(1)")  # replicas may start together
