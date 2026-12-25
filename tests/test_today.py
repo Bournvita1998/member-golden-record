@@ -15,8 +15,8 @@ SNAPSHOT = date(2026, 12, 16)
 CURRENT = json.loads(Path(__file__).with_name("current_worklists.json").read_text())
 
 
-def today(client, headers=READER, **params):
-    return client.get("/v1/worklist/today", params=params, headers=headers)
+def today(client, headers=READER, care_manager="Brooks T."):
+    return client.get("/v1/worklist/today", params={"care_manager": care_manager}, headers=headers)
 
 
 def ids(body):
@@ -67,14 +67,38 @@ def test_known_member_is_doubled(client):
     assert {g["measure"]: g["days_left"] for g in first["gaps"]} == {"BCS-E": 83, "CBP": 20, "GSD": 27}
 
 
-def test_whole_plan_list_is_20_callable_members(client):
+def test_each_care_manager_gets_their_own_callable_members(client):
     for p in PAGES:
         send(client, p)
+    for manager, expected in CURRENT.items():
+        body = today(client, care_manager=manager).json()
+        assert set(ids(body)) == set(expected)  # all have under 20, so weighting drops nobody
+        keys = [(m["last_contact_outcome"] == "wrong_number", -m["score"]) for m in body["data"]]
+        assert keys == sorted(keys)
+
+
+def test_list_stops_at_20_and_weighting_decides_who_is_on_it(client):
+    urgent = [BASE | {"mbr_id": f"SYN-M-1000{i:02}", "last_name": f"U{i}"} for i in range(20)]
+    later = [BASE | {"mbr_id": f"SYN-M-2000{i:02}", "last_name": f"L{i}", "risk_tier": 3, "open_gaps": ["BCS-E"]} for i in range(5)]
+    send(client, page(*later, *urgent))
     body = today(client).json()
-    allowed = {m for members in CURRENT.values() for m in members}
-    assert len(set(ids(body))) == 20 and set(ids(body)) <= allowed
-    scores = [m["score"] for m in body["data"]]
-    assert scores == sorted(scores, reverse=True)
+    assert (body["callable"], len(body["data"])) == (25, 20)
+    assert set(ids(body)) == {m["mbr_id"] for m in urgent}  # tier 2 doubled is 42, tier 3 is 31
+
+
+def test_short_list_explains_itself(client):
+    send(client, page(BASE, BASE | {"mbr_id": "SYN-M-000002", "last_name": "B", "outreach_opt_out": ""},
+                      BASE | {"mbr_id": "SYN-M-000003", "last_name": "C", "phone": "N/A", "deceased_date": "2026-11-01"},
+                      BASE | {"mbr_id": "SYN-M-000004", "last_name": "D", "care_manager": None}))
+    body = today(client).json()
+    assert (body["panel_size"], body["callable"]) == (3, 1)
+    assert body["excluded"] == {"consent_unknown": 1, "deceased": 1, "no_usable_phone": 1}
+    overview = client.get("/today", headers=READER).text
+    assert "1 consent unknown" in overview and "No care manager" in overview
+
+
+def test_care_manager_is_required(client):
+    assert client.get("/v1/worklist/today", headers=READER).status_code == 422
 
 
 def test_urgency_never_overrides_consent(client):
@@ -102,5 +126,5 @@ def test_page_escapes_and_needs_a_key(client):
     send(client, page(BASE | {"last_name": "<script>x"}))
     assert client.get("/today").status_code == 401
     assert today(client, headers=OTHER).status_code == 404
-    text = client.get("/today", params={"care_manager": ""}, headers=ADMIN).text
-    assert "Whole plan" in text and "&lt;script&gt;x" in text and "<script>" not in text
+    text = client.get("/today", params={"care_manager": "brooks t."}, headers=ADMIN).text
+    assert "20: Brooks T." in text and "&lt;script&gt;x" in text and "<script>" not in text

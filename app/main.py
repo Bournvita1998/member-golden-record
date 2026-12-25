@@ -8,6 +8,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlencode
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -271,15 +272,14 @@ def get_worklist(care_manager: str, who: Caller, conn: Db, source: Source, limit
 # --- Today's 20 ---
 # Kept apart from the current list on purpose: a fault here, or in the cutoffs file, cannot affect it.
 
-def todays_20(conn, tenant: str, source: str, care_manager: str | None) -> dict:
+def todays_20(conn, tenant: str, source: str, care_manager: str) -> dict:
     snapshot = conn.execute("""SELECT max(snapshot_date) FROM ingest_run WHERE tenant_id = %s AND source = %s
                                AND kind = 'members' AND status = 'completed'""", [tenant, source]).fetchone()[0]
-    where, args = "tenant_id = %s AND source = %s", [tenant, source]
-    if care_manager:
-        where, args = where + " AND lower(care_manager) = lower(%s)", args + [care_manager]
-    panel = rows(conn, f"SELECT * FROM golden_member WHERE {where}", args)
+    panel = rows(conn, """SELECT * FROM golden_member
+                          WHERE tenant_id = %s AND source = %s AND lower(care_manager) = lower(%s)""",
+                 [tenant, source, care_manager])
     if not panel:
-        raise HTTPException(404, "no members found")
+        raise HTTPException(404, "no members for this care manager")
     weighting = os.environ.get("DEADLINE_WEIGHTING", "on").lower() != "off"
     try:
         cutoffs = worklist.load_cutoffs()
@@ -306,12 +306,12 @@ def todays_20(conn, tenant: str, source: str, care_manager: str | None) -> dict:
         why = worklist.reasons(fields) + ([f"score doubled: {', '.join(urgent)}"] if urgent else [])
         data.append({"rank": rank, "score": score, "base_score": base, "reasons": why} | member)
     return {"snapshot_date": snapshot, "deadline_weighting": "on" if weighting else "off",
-            "care_manager": care_manager, "callable": len(ranked), "data": data}
+            "care_manager": panel[0]["care_manager"], **worklist.coverage(panel), "data": data}
 
 
 @app.get("/v1/worklist/today")
-def get_today(who: Caller, conn: Db, source: Source, care_manager: str | None = None):
-    """The 20 members to call today, for the whole plan or one care manager.
+def get_today(care_manager: str, who: Caller, conn: Db, source: Source):
+    """Up to 20 members for one care manager to call today, plus why others are left out.
 
     A member's score doubles once if any open gap is under 30 days from its cutoff,
     counted from the export snapshot. Consent and duplicate rules match /v1/worklist.
@@ -319,30 +319,50 @@ def get_today(who: Caller, conn: Db, source: Source, care_manager: str | None = 
     return todays_20(conn, who["tenant"], source, care_manager)
 
 
+PAGE_STYLE = """<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<style>body{font:15px system-ui;margin:2rem}table{border-collapse:collapse;margin:1rem 0}
+td,th{border:1px solid #ccc;padding:.4rem .7rem;text-align:left;vertical-align:top}small{color:#555}</style>"""
+
+
+def left_out(excluded: dict) -> str:
+    return html.escape(", ".join(f"{count} {reason.replace('_', ' ')}" for reason, count in excluded.items()) or "none")
+
+
 @app.get("/today", response_class=HTMLResponse)
-def today_page(who: Caller, conn: Db, source: Source, care_manager: str | None = None):
+def today_page(who: Caller, conn: Db, source: Source, care_manager: str = ""):
     """Today's 20 as a page. In a browser, leave the username blank and use the key as password."""
-    t = todays_20(conn, who["tenant"], source, care_manager)
-    managers = [m for (m,) in conn.execute(
-        """SELECT DISTINCT care_manager FROM golden_member
-           WHERE tenant_id = %s AND source = %s AND care_manager IS NOT NULL ORDER BY 1""", [who["tenant"], source])]
     e = lambda value: html.escape(str(value))
-    options = "".join(f"<option{' selected' if m == care_manager else ''}>{e(m)}</option>" for m in managers)
+    if not care_manager:
+        # Only the columns that decide who is left out, not whole records.
+        panels = {}
+        for row in rows(conn, """SELECT care_manager, blocks, group_blocks, jsonb_build_object('fields', jsonb_build_object(
+                                     'open_gaps', record->'fields'->'open_gaps', 'phone', record->'fields'->'phone')) AS record
+                                 FROM golden_member WHERE tenant_id = %s AND source = %s
+                                 ORDER BY care_manager NULLS LAST""", [who["tenant"], source]):
+            panels.setdefault(row["care_manager"], []).append(row)
+        body = ""
+        for name, panel in panels.items():
+            c = worklist.coverage(panel)
+            link = f'<a href="/today?{urlencode({"care_manager": name, "source": source})}">{e(name)}</a>' if name else "No care manager"
+            body += (f"<tr><td>{link}</td><td>{c['panel_size']}</td><td>{c['callable']}</td>"
+                     f"<td>{left_out(c['excluded'])}</td></tr>")
+        return f"""<!doctype html><html lang="en"><title>Today's 20</title>{PAGE_STYLE}
+<h1>Today's 20</h1><p>Up to 20 members per care manager. Choose a name to see the list.</p>
+<table><tr><th>Care manager</th><th>Members</th><th>Can be called</th><th>Left out (a member can have two reasons)</th></tr>
+{body}</table></html>"""
+
+    t = todays_20(conn, who["tenant"], source, care_manager)
     body = "".join(
         f"<tr><td>{m['rank']}</td><td>{e(m['first_name'])} {e(m['last_name'])}<br><small>{e(m['mbr_id'])}</small></td>"
-        f"<td>{e(m['phone'])}<br><small>language: {e(m['preferred_language'])}</small></td><td>{e(m['care_manager'])}</td>"
+        f"<td>{e(m['phone'])}<br><small>language: {e(m['preferred_language'])}</small></td>"
         f"<td>{'<br>'.join(e(g['measure'] + (' (possibly closed)' if g['status'] != 'open' else '') + (f': {g["days_left"]} days left' if g['days_left'] is not None else '')) for g in m['gaps'])}</td>"
         f"<td>{m['score']}</td><td>{'<br>'.join(map(e, m['reasons']))}</td></tr>" for m in t["data"])
-    return f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>Today's 20</title>
-<meta name="viewport" content="width=device-width">
-<style>body{{font:15px system-ui;margin:2rem}}table{{border-collapse:collapse;margin:1rem 0}}
-td,th{{border:1px solid #ccc;padding:.4rem .7rem;text-align:left;vertical-align:top}}small{{color:#555}}</style>
-<h1>Today's 20: {e(care_manager or "whole plan")}</h1>
-<form><label>Care manager <select name="care_manager"><option value="">Whole plan</option>{options}</select></label>
-<button>Show</button></form>
-<p>Showing {len(t["data"])} of {t["callable"]} members who can be called. Days are counted from the
-{t["snapshot_date"]} export. Deadline weighting is {t["deadline_weighting"]}.</p>
-<table><tr><th>Rank</th><th>Member</th><th>Phone</th><th>Care manager</th><th>Open gaps</th><th>Score</th><th>Why</th></tr>
+    return f"""<!doctype html><html lang="en"><title>Today's 20: {e(t["care_manager"])}</title>{PAGE_STYLE}
+<p><a href="/today">All care managers</a></p><h1>Today's 20: {e(t["care_manager"])}</h1>
+<p>Showing {len(t["data"])} of {t["callable"]} members who can be called, from {t["panel_size"]} in total.
+Left out: {left_out(t["excluded"])}.</p>
+<p>Days are counted from the {t["snapshot_date"]} export. Deadline weighting is {t["deadline_weighting"]}.</p>
+<table><tr><th>Rank</th><th>Member</th><th>Phone</th><th>Open gaps</th><th>Score</th><th>Why</th></tr>
 {body}</table></html>"""
 
 

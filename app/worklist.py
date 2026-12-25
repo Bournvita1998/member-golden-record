@@ -1,5 +1,6 @@
 """Rank the members a care manager can call."""
 import csv
+from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 
@@ -109,3 +110,10 @@ def today_key(fields: dict, mbr_id: str, cutoffs: dict[str, date], snapshot: dat
     """Wrong numbers stay last, and ties break as they do in the current list."""
     wrong, _, _, last_contact, _ = priority_key(fields, mbr_id)
     return wrong, -today_score(fields, cutoffs, snapshot), last_contact, mbr_id
+
+
+def coverage(panel: list[dict]) -> dict:
+    """How many of these members can be called, and why the rest cannot."""
+    why = [exclusions(row) for row in panel]
+    return {"panel_size": len(panel), "callable": sum(not w for w in why),
+            "excluded": dict(Counter(reason for w in why for reason in w).most_common())}
