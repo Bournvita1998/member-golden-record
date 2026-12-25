@@ -237,6 +237,11 @@ def test_unusable_page_is_rejected(client, doc):
     assert send(client, doc).status_code == 422
 
 
+def test_bare_url_opens_the_docs(client):
+    response = client.get("/")
+    assert (response.status_code, response.url.path) == (200, "/docs")
+
+
 def test_health(client):
     assert client.get("/healthz").status_code == client.get("/readyz").status_code == 200
     assert "golden_members 0" in client.get("/metrics").text

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import APIKeyHeader, HTTPBasic, HTTPBasicCredentials
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -110,6 +110,11 @@ Source = Annotated[str, Depends(known_source)]
 
 def rows(conn, sql: str, args) -> list[dict]:
     return conn.cursor(row_factory=dict_row).execute(sql, args).fetchall()
+
+
+@app.get("/", include_in_schema=False)
+def home():
+    return RedirectResponse("/docs")
 
 
 # --- health ---
