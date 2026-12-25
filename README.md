@@ -37,6 +37,8 @@ Send the key as `X-API-Key`. The key decides the tenant, so a request cannot nam
 | `GET /v1/members/{mbr_id}` | reader | Golden record, claims, and the origin of every field |
 | `GET /v1/members?care_manager=&gap=&risk_tier=&contactable=` | reader | Search |
 | `GET /v1/worklist?care_manager=&limit=20` | reader | Ranked call list, with reasons and exclusion counts |
+| `GET /v1/worklist/today?care_manager=` | reader | Today's 20, weighted by cutoff; whole plan if no care manager is given |
+| `GET /today` | reader | The same as a page (key as password, any username) |
 | `GET /v1/review-queue`, `POST /v1/review-queue/{id}/confirm-distinct` | admin | Suspected duplicates |
 | `GET /v1/quarantine`, `/v1/members/{mbr_id}/audit` | admin | Dead letters; merge and access history |
 | `GET /admin`, `/v1/status` | admin | Status page (key as password, any username) and the same as JSON |
@@ -65,6 +67,20 @@ The same four files, loaded twice into the deployed service:
 
 Tests also cover shuffled pages, concurrent and overlapping uploads, stale records and a crash midway through a page.
 
+## Today's 20
+
+A narrower daily view on top of the current list, which is unchanged: `tests/current_worklists.json` pins its order from before this change.
+
+- **Who:** exactly the members `/v1/worklist` allows. Urgency never overrides consent, death or a duplicate hold.
+- **Score:** 10 per risk tier plus 1 per open gap. The current list had no score, and this one gives the same order. Known wrong numbers still go last.
+- **Weighting:** the score doubles once if any open gap is 0 to 29 days from its cutoff in `data/measure_cutoffs.csv`, counted from the latest export's snapshot date. A cutoff that has passed adds nothing.
+- **Off switch:** set `DEADLINE_WEIGHTING=off` and restart. The order returns to the current list's.
+- **Isolation:** if the cutoffs file is unreadable, this view returns 503 and the current list keeps working.
+
+**It changes little today.** From the 2026-12-16 snapshot, CBP (20 days) and GSD (27) are urgent and BCS-E (83) is not. That doubles 65 of the 70 callable members, so only one person in the plan-wide 20 differs: a tier 4 member with only a BCS-E gap drops out for a tier 3 member with CBP.
+
+Known limits: the whole-plan list ranks in memory, so it needs ranking in SQL before 339,000 members. Days are counted from the snapshot, so a stale export overstates the time left.
+
 ## Data issues found
 
 | Finding | Count | Handling |
@@ -87,6 +103,7 @@ No ID repeats within the export, and no claim conflicts with an open gap. Tests 
 |---|---|
 | Risk tier 4 is the highest. Neither the dictionary nor the data says. It is one constant in `app/worklist.py` and needs no re-ingest | Tobias |
 | The priority order above | Tobias, care managers |
+| Today's 20 is plan-wide by default, and a member doubles once, not once per urgent gap | Tobias |
 | Blank opt-out means "do not contact yet" | Fatima, Compliance |
 | `A1C-LAB` is evidence for GSD. It shows a test happened, not its result | Quality |
 | A member missing from an export has not left the plan | Northstar |
